@@ -280,7 +280,7 @@ app.post('/api/orders/:id/pay', async (req, res) => {
           authorization: rzpAuthHeader()
         },
         body: JSON.stringify({
-          amount: order.total * 100,
+          amount: order.subtotal * 100,
           currency: 'INR',
           receipt: order.id,
           line_items_total: order.subtotal * 100,
@@ -297,7 +297,7 @@ app.post('/api/orders/:id/pay', async (req, res) => {
 
     res.json({
       key: RAZORPAY_KEY_ID,
-      amount: order.total * 100,
+      amount: order.subtotal * 100,
       currency: 'INR',
       orderId: rzpOrderId,
       name: order.customer.name,
