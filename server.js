@@ -59,9 +59,9 @@ function rateLimit(keyPrefix, maxHits, windowMs) {
 }
 
 const DEFAULT_PRODUCTS = [
-  { id: 'letter', name: 'The Christmas Letter', price: 299, days: 3, estimate: '2–3 days', image: 'letter.jpg', short: 'A few words. A little forever.', contents: ['Your personal letter, up to 150 words', 'Handmade cotton paper & wine-red envelope', 'Golden magnolia seal, dried wheat & postal details'] },
-  { id: 'keepsake', name: 'The Christmas Keepsake', price: 449, days: 3, estimate: '2–3 days', image: 'keepsake.jpg', short: 'Small things, thoughtfully gathered.', contents: ['Personalised wax-sealed letter', 'Mini scented candle, floral pocket notebook & enamel charm', 'Dried wheat & premium kraft packaging'] },
-  { id: 'blind', name: 'Blind Date with a Book', price: 999, days: 4, estimate: '3–4 days', image: 'blind-book.jpg', short: 'A story you haven’t met yet.', contents: ['One genuine book chosen for your favourite genre', 'Personalised wax-sealed letter, candle & floral notebook', 'Premium metal bookmark, enamel charm & dried wheat', 'Premium vintage packaging'] },
+  { id: 'letter', name: 'The Christmas Letter', price: 299, days: 3, estimate: '2–3 days', image: 'letter.jpg', short: 'A few words. A little forever.', contents: ['Your personal printed letter, up to 150 words', 'Handmade cotton paper & wine-red envelope', 'Golden magnolia seal, dried wheat & postal details'] },
+  { id: 'keepsake', name: 'The Christmas Keepsake', price: 449, days: 3, estimate: '2–3 days', image: 'keepsake.jpg', short: 'Small things, thoughtfully gathered.', contents: ['Personalised printed wax-sealed letter', 'Mini scented candle, floral pocket notebook & enamel charm', 'Dried wheat & premium kraft packaging'] },
+  { id: 'blind', name: 'Blind Date with a Book', price: 999, days: 4, estimate: '3–4 days', image: 'blind-book.jpg', short: 'A story you haven’t met yet.', contents: ['One genuine book chosen for your favourite genre', 'Personalised printed wax-sealed letter, candle & floral notebook', 'Premium metal bookmark, enamel charm & dried wheat', 'Premium vintage packaging'] },
   { id: 'custom', name: 'Choose Your Own Book', price: 1199, days: 5, estimate: '3–5 days', image: 'chosen-book.jpg', short: 'Their favourite story. Your words.', contents: ['One specific genuine book, approved before payment', 'Everything in Blind Date with a Book', 'Book procurement budget up to ₹600; subject to availability'] }
 ];
 
@@ -70,9 +70,8 @@ const DEFAULT_ACCESSORIES = [
   { id: 'notebook', name: 'Floral pocket notebook', price: 79, cost: 30, image: 'floral-notebook.jpg', description: 'A small home for passing thoughts.', material: 'notebooks', max: 5, enabled: true },
   { id: 'bookmark', name: 'Premium Van Gogh metal bookmark', price: 199, cost: 85, image: 'van-gogh-bookmark.jpg', description: 'Keep their place with a little art.', material: 'bookmarks', max: 5, enabled: true },
   { id: 'charm', name: 'Decorative enamel charm', price: 39, cost: 15, image: 'enamel-charm.jpg', description: 'A tiny keepsake, full of character.', material: 'charms', max: 5, enabled: true },
-  { id: 'letter', name: 'Additional wax-sealed letter', price: 129, cost: 35, image: 'additional-letter.jpg', description: 'Another person. Another little story.', max: 3, enabled: true },
-  { id: 'page', name: 'Additional letter page', price: 49, cost: 10, image: 'additional-page.jpg', description: '150 more words for everything left to say.', material: 'sheets', max: 5, enabled: true },
-  { id: 'handwriting', name: 'Handwritten letter upgrade', price: 99, cost: 0, image: 'handwritten-letter.jpg', description: 'Your words, carefully written by hand. Per sheet.', material: 'handwriting', max: 10, enabled: true },
+  { id: 'letter', name: 'Additional wax-sealed letter', price: 129, cost: 35, image: 'additional-letter.jpg', description: 'Another person. Another little printed story.', max: 3, enabled: true },
+  { id: 'page', name: 'Additional letter page', price: 49, cost: 10, image: 'additional-page.jpg', description: '150 more printed words for everything left to say.', material: 'sheets', max: 5, enabled: true },
   { id: 'box', name: 'Premium kraft gift box', price: 99, cost: 40, image: 'kraft-gift-box.jpg', description: 'A beautifully wrapped home for their gift.', material: 'boxes', max: 1, enabled: true },
   { id: 'rose', name: 'Fresh rose', price: 79, cost: 35, image: null, description: 'A fresh finishing touch. Coming when sourcing is confirmed.', material: 'roses', max: 1, enabled: false }
 ];
@@ -86,8 +85,8 @@ const INCLUDED = {
 
 const DEFAULT_DB = {
   orders: [],
-  materials: { candles: 50, notebooks: 50, bookmarks: 30, charms: 60, sheets: 200, handwriting: 100, boxes: 50, roses: 0 },
-  planned: { candles: 50, notebooks: 50, bookmarks: 30, charms: 60, sheets: 200, handwriting: 100, boxes: 50, roses: 0 },
+  materials: { candles: 50, notebooks: 50, bookmarks: 30, charms: 60, sheets: 200, boxes: 50, roses: 0 },
+  planned: { candles: 50, notebooks: 50, bookmarks: 30, charms: 60, sheets: 200, boxes: 50, roses: 0 },
   accessories: DEFAULT_ACCESSORIES,
   pins: ['201301', '201303', '201304', '201305', '201306', '201307', '201308', '201309', '201310', '201311', '201312', '201314', '201315', '201318']
 };
@@ -231,14 +230,6 @@ app.post('/api/orders', rateLimit('orders', 20, 15 * 60 * 1000), (req, res) => {
         const qty = Math.max(1, Math.min(acc.max || 10, Math.floor(Number(a.quantity) || 1)));
         return { id: acc.id, name: acc.name, price: acc.price, quantity: qty, letters: Array.isArray(a.letters) ? a.letters : [] };
       }).filter(Boolean);
-
-      // Enforce handwriting quantity = 1 + extra pages + extra letters
-      const hand = extras.find(e => e.id === 'handwriting');
-      if (hand) {
-        const extraPages = extras.find(e => e.id === 'page')?.quantity || 0;
-        const extraLetters = extras.find(e => e.id === 'letter')?.quantity || 0;
-        hand.quantity = 1 + extraPages + extraLetters;
-      }
 
       // Enforce kraft gift box when bulky extras are added to The Christmas Letter
       if (p.id === 'letter' && extras.some(e => e.id === 'candle' || e.id === 'notebook') && !extras.some(e => e.id === 'box')) {
