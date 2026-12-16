@@ -299,21 +299,34 @@ app.post('/api/orders/:id/pay', async (req, res) => {
   try {
     let rzpOrderId = order.razorpayOrderId;
     if (!rzpOrderId) {
-      const lineItems = order.items.map(item => {
-        const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
-        const itemTotal = (p?.price || 0) + (item.extras || []).reduce((s, e) => s + e.price * e.quantity, 0);
-        return {
-          sku: item.product,
-          variant_id: item.product,
-          price: itemTotal * 100,
-          offer_price: itemTotal * 100,
+      const lineItems = [
+        ...order.items.map(item => {
+          const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
+          const itemTotal = (p?.price || 0) + (item.extras || []).reduce((s, e) => s + e.price * e.quantity, 0);
+          return {
+            sku: item.product,
+            variant_id: item.product,
+            price: itemTotal * 100,
+            offer_price: itemTotal * 100,
+            tax_amount: 0,
+            quantity: 1,
+            name: p?.name || item.product,
+            description: `To ${item.recipient}`,
+            weight: 500
+          };
+        }),
+        {
+          sku: 'gn-delivery',
+          variant_id: 'gn-delivery',
+          price: order.shipping * 100,
+          offer_price: order.shipping * 100,
           tax_amount: 0,
           quantity: 1,
-          name: p?.name || item.product,
-          description: `To ${item.recipient}`,
-          weight: 500
-        };
-      });
+          name: 'Greater Noida Christmas Delivery',
+          description: 'Flat delivery once per order',
+          weight: 0
+        }
+      ];
 
       const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
         method: 'POST',
@@ -325,8 +338,7 @@ app.post('/api/orders/:id/pay', async (req, res) => {
           amount: order.total * 100,
           currency: 'INR',
           receipt: order.id,
-          line_items_total: order.subtotal * 100,
-          shipping_fee: order.shipping * 100,
+          line_items_total: order.total * 100,
           line_items: lineItems,
           notes: { order_id: order.id, confirmed_date: order.confirmedDate || '' }
         })
@@ -416,10 +428,10 @@ app.post('/api/razorpay/shipping', (req, res) => {
       shipping_methods: [
         {
           id: 'gn-standard',
-          description: serviceable ? 'Greater Noida Christmas Delivery' : 'Sorry, we currently deliver in Greater Noida only',
+          description: serviceable ? 'Greater Noida Christmas Delivery (included in order total)' : 'Sorry, we currently deliver in Greater Noida only',
           name: 'Greater Noida Delivery',
           serviceable,
-          shipping_fee: 7900,
+          shipping_fee: 0,
           cod: false,
           cod_fee: 0
         }
