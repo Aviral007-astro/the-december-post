@@ -8,6 +8,7 @@ const PORT = process.env.PORT || 3000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'october2026';
 const RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || '').trim();
 const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+const RAZORPAY_WEBHOOK_SECRET = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
 const GOOGLE_SHEETS_WEBHOOK_URL = (process.env.GOOGLE_SHEETS_WEBHOOK_URL || '').trim();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -25,7 +26,10 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({
+  limit: '8mb',
+  verify: (req, res, buf) => { req.rawBody = buf; }
+}));
 app.use('/assets', express.static(path.join(__dirname, 'public', 'assets')));
 
 function safeEqual(a, b) {
@@ -364,30 +368,13 @@ app.post('/api/orders/:id/pay', async (req, res) => {
   }
 });
 
-app.post('/api/orders/:id/verify', async (req, res) => {
-  const order = db.orders.find(o => o.id === req.params.id);
-  const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  if (!order || !safeEqual(order.accessToken, auth)) return res.status(404).json({ error: 'Order not found.' });
-  if (order.status === 'paid') return res.json({ ok: true });
-
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
-  if (!order.razorpayOrderId || !safeEqual(razorpay_order_id, order.razorpayOrderId)) {
-    return res.status(400).json({ error: 'Order ID mismatch.' });
-  }
-  const expected = crypto.createHmac('sha256', RAZORPAY_KEY_SECRET)
-    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest('hex');
-
-  if (!safeEqual(expected, razorpay_signature)) {
-    return res.status(400).json({ error: 'Payment signature verification failed.' });
-  }
-
+async function finalizePaidOrder(order, razorpayOrderId, razorpayPaymentId, eventType) {
+  if (order.status === 'paid') return;
   order.status = 'paid';
-  order.razorpayPaymentId = razorpay_payment_id;
+  order.razorpayPaymentId = razorpayPaymentId;
 
-  // Fetch shipping address collected by Razorpay Magic Checkout
   try {
-    const rzpRes = await fetch(`https://api.razorpay.com/v1/orders/${razorpay_order_id}`, {
+    const rzpRes = await fetch(`https://api.razorpay.com/v1/orders/${razorpayOrderId}`, {
       headers: { authorization: rzpAuthHeader() }
     });
     if (rzpRes.ok) {
@@ -409,7 +396,52 @@ app.post('/api/orders/:id/verify', async (req, res) => {
   }
 
   saveDb();
-  syncToGoogleSheet(order, 'ORDER_PAID');
+  syncToGoogleSheet(order, eventType);
+}
+
+app.post('/api/orders/:id/verify', async (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!order || !safeEqual(order.accessToken, auth)) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status === 'paid') return res.json({ ok: true });
+
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+  if (!order.razorpayOrderId || !safeEqual(razorpay_order_id, order.razorpayOrderId)) {
+    return res.status(400).json({ error: 'Order ID mismatch.' });
+  }
+  const expected = crypto.createHmac('sha256', RAZORPAY_KEY_SECRET)
+    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+    .digest('hex');
+
+  if (!safeEqual(expected, razorpay_signature)) {
+    return res.status(400).json({ error: 'Payment signature verification failed.' });
+  }
+
+  await finalizePaidOrder(order, razorpay_order_id, razorpay_payment_id, 'ORDER_PAID');
+  res.json({ ok: true });
+});
+
+// --- Razorpay Webhook (handles payment.captured / order.paid even if mobile browser closes) ---
+app.post('/api/razorpay/webhook', async (req, res) => {
+  if (!RAZORPAY_WEBHOOK_SECRET) return res.status(503).json({ error: 'Webhook secret not configured.' });
+  const sig = req.headers['x-razorpay-signature'];
+  const expected = crypto.createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
+    .update(req.rawBody || Buffer.from(JSON.stringify(req.body || {})))
+    .digest('hex');
+  if (!sig || !safeEqual(expected, sig)) {
+    return res.status(400).json({ error: 'Invalid webhook signature.' });
+  }
+
+  const event = req.body?.event;
+  if (event === 'payment.captured' || event === 'order.paid') {
+    const payment = req.body?.payload?.payment?.entity;
+    const rzpOrderId = payment?.order_id || req.body?.payload?.order?.entity?.id;
+    const paymentId = payment?.id || '';
+    const order = rzpOrderId ? db.orders.find(o => o.razorpayOrderId === rzpOrderId) : null;
+    if (order) {
+      await finalizePaidOrder(order, rzpOrderId, paymentId, 'ORDER_PAID_WEBHOOK');
+    }
+  }
   res.json({ ok: true });
 });
 
