@@ -13,8 +13,39 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
 app.use(express.json({ limit: '8mb' }));
 app.use('/assets', express.static(path.join(__dirname, 'public', 'assets')));
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a || ''));
+  const bufB = Buffer.from(String(b || ''));
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+const rateBuckets = new Map();
+function rateLimit(keyPrefix, maxHits, windowMs) {
+  return (req, res, next) => {
+    const key = `${keyPrefix}:${req.ip}`;
+    const now = Date.now();
+    const hits = (rateBuckets.get(key) || []).filter(t => now - t < windowMs);
+    if (hits.length >= maxHits) return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    hits.push(now);
+    rateBuckets.set(key, hits);
+    next();
+  };
+}
 
 const DEFAULT_PRODUCTS = [
   { id: 'letter', name: 'The Christmas Letter', price: 299, days: 3, estimate: '2–3 days', image: 'letter.jpg', short: 'A few words. A little forever.', contents: ['Your personal letter, up to 150 words', 'Handmade cotton paper & wine-red envelope', 'Golden magnolia seal, dried wheat & postal details'] },
@@ -153,9 +184,9 @@ app.get('/api/config', (req, res) => {
   });
 });
 
-app.post('/api/orders', (req, res) => {
+app.post('/api/orders', rateLimit('orders', 20, 15 * 60 * 1000), (req, res) => {
   const { items, customer, delivery, idempotency, accessToken } = req.body || {};
-  if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Your basket is empty.' });
+  if (!Array.isArray(items) || !items.length || items.length > 20) return res.status(400).json({ error: 'Please select between 1 and 20 gifts.' });
   if (!customer?.name || !customer?.phone || !customer?.email) return res.status(400).json({ error: 'Please complete your contact details.' });
 
   if (idempotency) {
@@ -211,7 +242,7 @@ app.post('/api/orders', (req, res) => {
 app.get('/api/orders/:id', (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  if (!order || order.accessToken !== auth) return res.status(404).json({ error: 'Order not found or invalid private link.' });
+  if (!order || !safeEqual(order.accessToken, auth)) return res.status(404).json({ error: 'Order not found or invalid private link.' });
   const { accessToken, idempotency, ...safeOrder } = order;
   res.json({ ...safeOrder, availableDates: getAvailableDates(order.items) });
 });
@@ -219,7 +250,7 @@ app.get('/api/orders/:id', (req, res) => {
 app.post('/api/orders/:id/pay', async (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  if (!order || order.accessToken !== auth) return res.status(404).json({ error: 'Order not found.' });
+  if (!order || !safeEqual(order.accessToken, auth)) return res.status(404).json({ error: 'Order not found.' });
   if (order.status !== 'approved') return res.status(400).json({ error: 'This order is not ready for payment yet.' });
   if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) return res.status(503).json({ error: 'Razorpay is not configured on the server yet.' });
 
@@ -281,14 +312,15 @@ app.post('/api/orders/:id/pay', async (req, res) => {
 app.post('/api/orders/:id/verify', async (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  if (!order || order.accessToken !== auth) return res.status(404).json({ error: 'Order not found.' });
+  if (!order || !safeEqual(order.accessToken, auth)) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status === 'paid') return res.json({ ok: true });
 
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
   const expected = crypto.createHmac('sha256', RAZORPAY_KEY_SECRET)
     .update(`${razorpay_order_id}|${razorpay_payment_id}`)
     .digest('hex');
 
-  if (expected !== razorpay_signature) {
+  if (!safeEqual(expected, razorpay_signature)) {
     return res.status(400).json({ error: 'Payment signature verification failed.' });
   }
 
@@ -353,11 +385,12 @@ app.post('/api/razorpay/shipping', (req, res) => {
 });
 
 // --- Admin API ---
-app.post('/api/admin/login', (req, res) => {
-  if (req.body?.password !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Incorrect password.' });
+app.post('/api/admin/login', rateLimit('admin-login', 5, 15 * 60 * 1000), (req, res) => {
+  if (!safeEqual(req.body?.password, ADMIN_PASSWORD)) return res.status(401).json({ error: 'Incorrect password.' });
   const sid = crypto.randomBytes(24).toString('hex');
   sessions.add(sid);
-  res.setHeader('Set-Cookie', `dp_admin=${sid}; HttpOnly; SameSite=Lax; Path=/`);
+  const secure = (req.secure || req.headers['x-forwarded-proto'] === 'https') ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `dp_admin=${sid}; HttpOnly; SameSite=Lax; Path=/${secure}`);
   res.json({ ok: true });
 });
 
@@ -432,7 +465,10 @@ app.post('/api/admin/catalog', requireAdmin, (req, res) => {
 app.post('/api/admin/photo/:id', requireAdmin, (req, res) => {
   const acc = db.accessories.find(a => a.id === req.params.id);
   if (!acc) return res.status(404).json({ error: 'Item not found.' });
-  if (req.body?.image) acc.image = req.body.image;
+  if (typeof req.body?.image !== 'string' || !/^data:image\/(jpeg|png|webp);base64,/.test(req.body.image)) {
+    return res.status(400).json({ error: 'Only JPEG, PNG, or WebP images are allowed.' });
+  }
+  acc.image = req.body.image;
   saveDb();
   res.json({ ok: true });
 });
