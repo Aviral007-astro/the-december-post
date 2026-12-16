@@ -1,0 +1,444 @@
+const express = require('express');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'october2026';
+const RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || '').trim();
+const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+const GOOGLE_SHEETS_WEBHOOK_URL = (process.env.GOOGLE_SHEETS_WEBHOOK_URL || '').trim();
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+app.use(express.json({ limit: '8mb' }));
+app.use('/assets', express.static(path.join(__dirname, 'public', 'assets')));
+
+const DEFAULT_PRODUCTS = [
+  { id: 'letter', name: 'The Christmas Letter', price: 299, days: 3, estimate: '2–3 days', image: 'letter.jpg', short: 'A few words. A little forever.', contents: ['Your personal letter, up to 150 words', 'Handmade cotton paper & wine-red envelope', 'Golden magnolia seal, dried wheat & postal details'] },
+  { id: 'keepsake', name: 'The Christmas Keepsake', price: 449, days: 3, estimate: '2–3 days', image: 'keepsake.jpg', short: 'Small things, thoughtfully gathered.', contents: ['Personalised wax-sealed letter', 'Mini scented candle, floral pocket notebook & enamel charm', 'Dried wheat & premium kraft packaging'] },
+  { id: 'blind', name: 'Blind Date with a Book', price: 999, days: 4, estimate: '3–4 days', image: 'blind-book.jpg', short: 'A story you haven’t met yet.', contents: ['One genuine book chosen for your favourite genre', 'Personalised wax-sealed letter, candle & floral notebook', 'Premium metal bookmark, enamel charm & dried wheat', 'Premium vintage packaging'] },
+  { id: 'custom', name: 'Choose Your Own Book', price: 1199, days: 5, estimate: '3–5 days', image: 'chosen-book.jpg', short: 'Their favourite story. Your words.', contents: ['One specific genuine book, approved before payment', 'Everything in Blind Date with a Book', 'Book procurement budget up to ₹600; subject to availability'] }
+];
+
+const DEFAULT_ACCESSORIES = [
+  { id: 'candle', name: 'Mini scented candle', price: 129, cost: 45, image: 'scented-candle.jpg', description: 'A little warmth for a winter evening.', material: 'candles', max: 5, enabled: true },
+  { id: 'notebook', name: 'Floral pocket notebook', price: 79, cost: 30, image: 'floral-notebook.jpg', description: 'A small home for passing thoughts.', material: 'notebooks', max: 5, enabled: true },
+  { id: 'bookmark', name: 'Premium Van Gogh metal bookmark', price: 199, cost: 85, image: 'van-gogh-bookmark.jpg', description: 'Keep their place with a little art.', material: 'bookmarks', max: 5, enabled: true },
+  { id: 'charm', name: 'Decorative enamel charm', price: 39, cost: 15, image: 'enamel-charm.jpg', description: 'A tiny keepsake, full of character.', material: 'charms', max: 5, enabled: true },
+  { id: 'letter', name: 'Additional wax-sealed letter', price: 129, cost: 35, image: 'additional-letter.jpg', description: 'Another person. Another little story.', max: 3, enabled: true },
+  { id: 'page', name: 'Additional letter page', price: 49, cost: 10, image: 'additional-page.jpg', description: '150 more words for everything left to say.', material: 'sheets', max: 5, enabled: true },
+  { id: 'handwriting', name: 'Handwritten letter upgrade', price: 99, cost: 0, image: 'handwritten-letter.jpg', description: 'Your words, carefully written by hand. Per sheet.', material: 'handwriting', max: 10, enabled: true },
+  { id: 'box', name: 'Premium kraft gift box', price: 99, cost: 40, image: 'kraft-gift-box.jpg', description: 'A beautifully wrapped home for their gift.', material: 'boxes', max: 1, enabled: true },
+  { id: 'rose', name: 'Fresh rose', price: 79, cost: 35, image: null, description: 'A fresh finishing touch. Coming when sourcing is confirmed.', material: 'roses', max: 1, enabled: false }
+];
+
+const INCLUDED = {
+  letter: [],
+  keepsake: ['candle', 'notebook', 'charm', 'box'],
+  blind: ['candle', 'notebook', 'bookmark', 'charm', 'box'],
+  custom: ['candle', 'notebook', 'bookmark', 'charm', 'box']
+};
+
+const DEFAULT_DB = {
+  orders: [],
+  materials: { candles: 50, notebooks: 50, bookmarks: 30, charms: 60, sheets: 200, handwriting: 100, boxes: 50, roses: 0 },
+  planned: { candles: 50, notebooks: 50, bookmarks: 30, charms: 60, sheets: 200, handwriting: 100, boxes: 50, roses: 0 },
+  accessories: DEFAULT_ACCESSORIES,
+  pins: ['201301', '201303', '201304', '201305', '201306', '201307', '201308', '201309', '201310', '201311', '201312', '201314', '201315', '201318']
+};
+
+function loadDb() {
+  try {
+    if (fs.existsSync(DB_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+      return { ...DEFAULT_DB, ...parsed };
+    }
+  } catch (err) {
+    console.error('Failed to load DB, using defaults:', err.message);
+  }
+  return JSON.parse(JSON.stringify(DEFAULT_DB));
+}
+
+let db = loadDb();
+function saveDb() {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
+}
+
+const sessions = new Set();
+function parseCookies(req) {
+  const out = {};
+  const header = req.headers.cookie || '';
+  header.split(';').forEach(part => {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+function requireAdmin(req, res, next) {
+  const sid = parseCookies(req).dp_admin;
+  if (!sid || !sessions.has(sid)) return res.status(401).json({ error: 'Please sign in.' });
+  next();
+}
+
+function getAvailableDates(items) {
+  const now = Date.now();
+  const open = new Date('2026-12-16T00:00:00+05:30').getTime();
+  const close = new Date('2026-12-22T23:59:59+05:30').getTime();
+  if (!items || !items.length || now < open || now > close) return [];
+  const lead = Math.max(...items.map(x => (DEFAULT_PRODUCTS.find(p => p.id === x.product)?.days || 3)));
+  const first = new Date(now + lead * 86400000 + 19800000).toISOString().slice(0, 10);
+  return Array.from({ length: 7 }, (_, i) => '2026-12-' + (19 + i)).filter(d => d >= first);
+}
+
+async function syncToGoogleSheet(order, eventType) {
+  if (!GOOGLE_SHEETS_WEBHOOK_URL) return;
+  try {
+    const summary = order.items.map((item, i) => {
+      const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
+      const extrasStr = (item.extras || []).map(e => `${e.name} x${e.quantity}`).join(', ');
+      return `#${i + 1} ${p ? p.name : item.product} (To: ${item.recipient}, From: ${item.sender})${extrasStr ? ' [' + extrasStr + ']' : ''}`;
+    }).join(' | ');
+
+    const letters = order.items.map((item, i) => `#${i + 1}: ${item.letter}`).join('\n---\n');
+
+    await fetch(GOOGLE_SHEETS_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        event: eventType,
+        orderId: order.id,
+        status: order.status,
+        createdAt: order.createdAt,
+        customerName: order.customer.name,
+        customerPhone: order.customer.phone,
+        customerEmail: order.customer.email,
+        requestedDate: order.delivery.date || '',
+        confirmedDate: order.confirmedDate || '',
+        deliveryAddress: [order.delivery.name, order.delivery.phone, order.delivery.address, order.delivery.locality, order.delivery.pin].filter(Boolean).join(', '),
+        instructions: order.delivery.instructions || '',
+        subtotal: order.subtotal,
+        shipping: order.shipping,
+        total: order.total,
+        itemsSummary: summary,
+        letters,
+        razorpayOrderId: order.razorpayOrderId || '',
+        razorpayPaymentId: order.razorpayPaymentId || ''
+      })
+    });
+  } catch (err) {
+    console.error('Google Sheets sync error:', err.message);
+  }
+}
+
+function rzpAuthHeader() {
+  return 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
+}
+
+// --- Public API ---
+app.get('/api/config', (req, res) => {
+  res.json({
+    products: DEFAULT_PRODUCTS,
+    accessories: db.accessories,
+    included: INCLUDED,
+    magic: true,
+    shipping: 79,
+    preview: false,
+    paymentsConnected: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET),
+    now: Date.now(),
+    open: new Date('2026-12-16T00:00:00+05:30').getTime(),
+    close: new Date('2026-12-22T23:59:59+05:30').getTime()
+  });
+});
+
+app.post('/api/orders', (req, res) => {
+  const { items, customer, delivery, idempotency, accessToken } = req.body || {};
+  if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Your basket is empty.' });
+  if (!customer?.name || !customer?.phone || !customer?.email) return res.status(400).json({ error: 'Please complete your contact details.' });
+
+  if (idempotency) {
+    const existing = db.orders.find(o => o.idempotency === idempotency);
+    if (existing) return res.json({ id: existing.id, token: existing.accessToken });
+  }
+
+  let subtotal = 0;
+  const normalizedItems = items.map(item => {
+    const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
+    if (!p) throw new Error('Invalid product selected.');
+    subtotal += p.price;
+    const extras = (item.extras || []).map(a => {
+      const acc = db.accessories.find(x => x.id === a.id);
+      if (!acc) return null;
+      const qty = Math.max(1, Math.min(acc.max || 10, Number(a.quantity) || 1));
+      subtotal += acc.price * qty;
+      return { id: acc.id, name: acc.name, price: acc.price, quantity: qty, letters: a.letters || [] };
+    }).filter(Boolean);
+    return { ...item, extras };
+  });
+
+  const shipping = 79;
+  const id = 'DP-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+  const token = accessToken || crypto.randomBytes(24).toString('hex');
+
+  const order = {
+    id,
+    idempotency: idempotency || null,
+    accessToken: token,
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+    customer,
+    delivery: { ...delivery, source: 'razorpay' },
+    confirmedDate: null,
+    items: normalizedItems,
+    subtotal,
+    shipping,
+    total: subtotal + shipping,
+    razorpayOrderId: null,
+    razorpayPaymentId: null
+  };
+
+  db.orders.unshift(order);
+  saveDb();
+  syncToGoogleSheet(order, 'ORDER_CREATED');
+  res.json({ id: order.id, token });
+});
+
+app.get('/api/orders/:id', (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!order || order.accessToken !== auth) return res.status(404).json({ error: 'Order not found or invalid private link.' });
+  const { accessToken, idempotency, ...safeOrder } = order;
+  res.json({ ...safeOrder, availableDates: getAvailableDates(order.items) });
+});
+
+app.post('/api/orders/:id/pay', async (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!order || order.accessToken !== auth) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status !== 'approved') return res.status(400).json({ error: 'This order is not ready for payment yet.' });
+  if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) return res.status(503).json({ error: 'Razorpay is not configured on the server yet.' });
+
+  try {
+    let rzpOrderId = order.razorpayOrderId;
+    if (!rzpOrderId) {
+      const lineItems = order.items.map(item => {
+        const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
+        const itemTotal = (p?.price || 0) + (item.extras || []).reduce((s, e) => s + e.price * e.quantity, 0);
+        return {
+          sku: item.product,
+          variant_id: item.product,
+          price: itemTotal * 100,
+          offer_price: itemTotal * 100,
+          tax_amount: 0,
+          quantity: 1,
+          name: p?.name || item.product,
+          description: `To ${item.recipient}`,
+          weight: 500
+        };
+      });
+
+      const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: rzpAuthHeader()
+        },
+        body: JSON.stringify({
+          amount: order.total * 100,
+          currency: 'INR',
+          receipt: order.id,
+          line_items_total: order.subtotal * 100,
+          line_items: lineItems,
+          notes: { order_id: order.id, confirmed_date: order.confirmedDate || '' }
+        })
+      });
+      const rzpData = await rzpRes.json();
+      if (!rzpRes.ok) throw new Error(rzpData.error?.description || 'Failed to create Razorpay order.');
+      rzpOrderId = rzpData.id;
+      order.razorpayOrderId = rzpOrderId;
+      saveDb();
+    }
+
+    res.json({
+      key: RAZORPAY_KEY_ID,
+      amount: order.total * 100,
+      currency: 'INR',
+      orderId: rzpOrderId,
+      name: order.customer.name,
+      email: order.customer.email,
+      phone: order.customer.phone
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/verify', async (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!order || order.accessToken !== auth) return res.status(404).json({ error: 'Order not found.' });
+
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+  const expected = crypto.createHmac('sha256', RAZORPAY_KEY_SECRET)
+    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+    .digest('hex');
+
+  if (expected !== razorpay_signature) {
+    return res.status(400).json({ error: 'Payment signature verification failed.' });
+  }
+
+  order.status = 'paid';
+  order.razorpayPaymentId = razorpay_payment_id;
+
+  // Fetch shipping address collected by Razorpay Magic Checkout
+  try {
+    const rzpRes = await fetch(`https://api.razorpay.com/v1/orders/${razorpay_order_id}`, {
+      headers: { authorization: rzpAuthHeader() }
+    });
+    if (rzpRes.ok) {
+      const rzpOrder = await rzpRes.json();
+      const addr = rzpOrder.customer_details?.shipping_address;
+      if (addr) {
+        order.delivery = {
+          ...order.delivery,
+          name: addr.name || order.customer.name,
+          phone: addr.contact || order.customer.phone,
+          address: [addr.line1, addr.line2].filter(Boolean).join(', '),
+          locality: addr.city || 'Greater Noida',
+          pin: addr.zipcode || ''
+        };
+      }
+    }
+  } catch (err) {
+    console.error('Could not fetch Razorpay shipping address:', err.message);
+  }
+
+  saveDb();
+  syncToGoogleSheet(order, 'ORDER_PAID');
+  res.json({ ok: true });
+});
+
+// --- Razorpay Magic Checkout Shipping Info API ---
+app.post('/api/razorpay/shipping', (req, res) => {
+  const addresses = Array.isArray(req.body?.addresses) ? req.body.addresses : [];
+  const allowedPins = new Set(db.pins.map(p => String(p).trim()));
+
+  const result = addresses.map(addr => {
+    const zip = String(addr.zipcode || '').trim();
+    const serviceable = allowedPins.has(zip);
+    return {
+      id: addr.id,
+      zipcode: zip,
+      country: addr.country || 'in',
+      shipping_methods: [
+        {
+          id: 'gn-standard',
+          description: serviceable ? 'Greater Noida Christmas Delivery' : 'Sorry, we currently deliver in Greater Noida only',
+          name: 'Greater Noida Delivery',
+          serviceable,
+          shipping_fee: 7900,
+          cod: false,
+          cod_fee: 0
+        }
+      ]
+    };
+  });
+
+  res.json({ addresses: result });
+});
+
+// --- Admin API ---
+app.post('/api/admin/login', (req, res) => {
+  if (req.body?.password !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Incorrect password.' });
+  const sid = crypto.randomBytes(24).toString('hex');
+  sessions.add(sid);
+  res.setHeader('Set-Cookie', `dp_admin=${sid}; HttpOnly; SameSite=Lax; Path=/`);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  const sid = parseCookies(req).dp_admin;
+  if (sid) sessions.delete(sid);
+  res.setHeader('Set-Cookie', 'dp_admin=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/orders', requireAdmin, (req, res) => {
+  res.json({
+    orders: db.orders.map(({ accessToken, ...o }) => o),
+    paymentsConnected: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET)
+  });
+});
+
+app.post('/api/admin/orders/:id/approve', requireAdmin, (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  order.status = 'approved';
+  order.confirmedDate = req.body.date || order.delivery.date;
+  order.procurementCost = req.body.procurementCost ?? null;
+  saveDb();
+  syncToGoogleSheet(order, 'ORDER_APPROVED');
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/orders/:id/decline', requireAdmin, (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  order.status = 'declined';
+  saveDb();
+  syncToGoogleSheet(order, 'ORDER_DECLINED');
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/orders/:id/link', requireAdmin, (req, res) => {
+  const order = db.orders.find(o => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const proto = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  res.json({ url: `${proto}://${host}/order/${order.id}#${order.accessToken}` });
+});
+
+app.get('/api/admin/catalog', requireAdmin, (req, res) => {
+  const accessoriesMap = {};
+  db.accessories.forEach(a => {
+    accessoriesMap[a.id] = { price: a.price, cost: a.cost || 0, max: a.max || 5, enabled: a.enabled !== false };
+  });
+  res.json({
+    materials: db.materials,
+    planned: db.planned,
+    reserved: {},
+    accessories: accessoriesMap,
+    pins: db.pins,
+    magicReady: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET && db.pins.length > 0)
+  });
+});
+
+app.post('/api/admin/catalog', requireAdmin, (req, res) => {
+  const { accessories, materials, pins } = req.body || {};
+  if (materials) db.materials = materials;
+  if (Array.isArray(pins)) db.pins = pins.filter(p => /^\d{6}$/.test(p));
+  if (accessories) {
+    db.accessories = db.accessories.map(a => accessories[a.id] ? { ...a, ...accessories[a.id] } : a);
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/photo/:id', requireAdmin, (req, res) => {
+  const acc = db.accessories.find(a => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Item not found.' });
+  if (req.body?.image) acc.image = req.body.image;
+  saveDb();
+  res.json({ ok: true });
+});
+
+// --- SPA Routes ---
+app.get(['/', '/admin', '/order/:id'], (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.listen(PORT, () => {
+  console.log(`The December Post running on http://localhost:${PORT}`);
+});

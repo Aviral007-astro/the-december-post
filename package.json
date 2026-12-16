@@ -1,0 +1,15 @@
+{
+  "name": "the-december-post",
+  "version": "1.0.0",
+  "description": "The December Post by October — Christmas gift storefront with Razorpay Magic Checkout & Google Sheets sync",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: the-december-post
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: GOOGLE_SHEETS_WEBHOOK_URL
+        sync: false
