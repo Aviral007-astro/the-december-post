@@ -130,7 +130,7 @@ function getAvailableDates(items) {
   if (!items || !items.length || now < open || now > close) return [];
   const lead = Math.max(...items.map(x => (DEFAULT_PRODUCTS.find(p => p.id === x.product)?.days || 3)));
   const first = new Date(now + lead * 86400000 + 19800000).toISOString().slice(0, 10);
-  return Array.from({ length: 7 }, (_, i) => '2026-12-' + (19 + i)).filter(d => d >= first);
+  return Array.from({ length: 5 }, (_, i) => '2026-12-' + (21 + i)).filter(d => d >= first);
 }
 
 async function syncToGoogleSheet(order, eventType) {
