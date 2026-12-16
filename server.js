@@ -39,6 +39,13 @@ function rateLimit(keyPrefix, maxHits, windowMs) {
   return (req, res, next) => {
     const key = `${keyPrefix}:${req.ip}`;
     const now = Date.now();
+    if (rateBuckets.size > 1000) {
+      for (const [k, arr] of rateBuckets) {
+        const fresh = arr.filter(t => now - t < windowMs);
+        if (fresh.length) rateBuckets.set(k, fresh);
+        else rateBuckets.delete(k);
+      }
+    }
     const hits = (rateBuckets.get(key) || []).filter(t => now - t < windowMs);
     if (hits.length >= maxHits) return res.status(429).json({ error: 'Too many requests. Please try again later.' });
     hits.push(now);
@@ -95,7 +102,9 @@ function loadDb() {
 
 let db = loadDb();
 function saveDb() {
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
+  const tmp = DB_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
+  fs.renameSync(tmp, DB_FILE);
 }
 
 const sessions = new Set();
@@ -133,7 +142,11 @@ async function syncToGoogleSheet(order, eventType) {
       return `#${i + 1} ${p ? p.name : item.product} (To: ${item.recipient}, From: ${item.sender})${extrasStr ? ' [' + extrasStr + ']' : ''}`;
     }).join(' | ');
 
-    const letters = order.items.map((item, i) => `#${i + 1}: ${item.letter}`).join('\n---\n');
+    const letters = order.items.map((item, i) => {
+      const extraLetters = (item.extras || [])
+        .flatMap(e => (e.letters || []).map((l, j) => `  [Extra Letter #${j + 1} To: ${l.recipient}, From: ${l.sender}]: ${l.letter}`));
+      return [`#${i + 1} (To: ${item.recipient}, From: ${item.sender}): ${item.letter}`, ...extraLetters].join('\n');
+    }).join('\n---\n');
 
     await fetch(GOOGLE_SHEETS_WEBHOOK_URL, {
       method: 'POST',
@@ -195,26 +208,53 @@ app.post('/api/orders', rateLimit('orders', 20, 15 * 60 * 1000), (req, res) => {
   }
 
   let subtotal = 0;
-  const normalizedItems = items.map(item => {
-    const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
-    if (!p) throw new Error('Invalid product selected.');
-    subtotal += p.price;
-    const extras = (item.extras || []).map(a => {
-      const acc = db.accessories.find(x => x.id === a.id);
-      if (!acc) return null;
-      const qty = Math.max(1, Math.min(acc.max || 10, Number(a.quantity) || 1));
-      subtotal += acc.price * qty;
-      return { id: acc.id, name: acc.name, price: acc.price, quantity: qty, letters: a.letters || [] };
-    }).filter(Boolean);
-    return { ...item, extras };
-  });
+  let normalizedItems;
+  try {
+    normalizedItems = items.map(item => {
+      const p = DEFAULT_PRODUCTS.find(x => x.id === item.product);
+      if (!p) throw new Error('Invalid product selected.');
+      subtotal += p.price;
+
+      const rawExtras = Array.isArray(item.extras) ? item.extras : [];
+      const seenExtras = new Set();
+      const extras = rawExtras.map(a => {
+        if (!a || seenExtras.has(a.id)) return null;
+        const acc = db.accessories.find(x => x.id === a.id);
+        if (!acc || acc.enabled === false) return null;
+        seenExtras.add(acc.id);
+        const qty = Math.max(1, Math.min(acc.max || 10, Math.floor(Number(a.quantity) || 1)));
+        return { id: acc.id, name: acc.name, price: acc.price, quantity: qty, letters: Array.isArray(a.letters) ? a.letters : [] };
+      }).filter(Boolean);
+
+      // Enforce handwriting quantity = 1 + extra pages + extra letters
+      const hand = extras.find(e => e.id === 'handwriting');
+      if (hand) {
+        const extraPages = extras.find(e => e.id === 'page')?.quantity || 0;
+        const extraLetters = extras.find(e => e.id === 'letter')?.quantity || 0;
+        hand.quantity = 1 + extraPages + extraLetters;
+      }
+
+      // Enforce kraft gift box when bulky extras are added to The Christmas Letter
+      if (p.id === 'letter' && extras.some(e => e.id === 'candle' || e.id === 'notebook') && !extras.some(e => e.id === 'box')) {
+        throw new Error('Candles and notebooks added to The Christmas Letter require the ₹99 Premium kraft gift box.');
+      }
+
+      extras.forEach(e => { subtotal += e.price * e.quantity; });
+      return { ...item, extras };
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
 
   const shipping = 79;
   const id = 'DP-' + crypto.randomBytes(3).toString('hex').toUpperCase();
   const token = accessToken || crypto.randomBytes(24).toString('hex');
   const needsApproval = normalizedItems.some(item => item.product === 'custom');
   const availableDates = getAvailableDates(normalizedItems);
-  const autoDate = delivery?.date && availableDates.includes(delivery.date) ? delivery.date : (availableDates[0] || delivery?.date || null);
+  if (!availableDates.length) {
+    return res.status(400).json({ error: 'Christmas orders are closed for the selected gifts.' });
+  }
+  const autoDate = delivery?.date && availableDates.includes(delivery.date) ? delivery.date : availableDates[0];
 
   const order = {
     id,
@@ -316,6 +356,9 @@ app.post('/api/orders/:id/verify', async (req, res) => {
   if (order.status === 'paid') return res.json({ ok: true });
 
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+  if (!order.razorpayOrderId || !safeEqual(razorpay_order_id, order.razorpayOrderId)) {
+    return res.status(400).json({ error: 'Order ID mismatch.' });
+  }
   const expected = crypto.createHmac('sha256', RAZORPAY_KEY_SECRET)
     .update(`${razorpay_order_id}|${razorpay_payment_id}`)
     .digest('hex');
@@ -397,7 +440,8 @@ app.post('/api/admin/login', rateLimit('admin-login', 5, 15 * 60 * 1000), (req, 
 app.post('/api/admin/logout', (req, res) => {
   const sid = parseCookies(req).dp_admin;
   if (sid) sessions.delete(sid);
-  res.setHeader('Set-Cookie', 'dp_admin=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+  const secure = (req.secure || req.headers['x-forwarded-proto'] === 'https') ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `dp_admin=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
   res.json({ ok: true });
 });
 
@@ -411,6 +455,7 @@ app.get('/api/admin/orders', requireAdmin, (req, res) => {
 app.post('/api/admin/orders/:id/approve', requireAdmin, (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status === 'paid' || order.razorpayOrderId) return res.status(400).json({ error: 'Order is locked once payment has started.' });
   order.status = 'approved';
   order.confirmedDate = req.body.date || order.delivery.date;
   order.procurementCost = req.body.procurementCost ?? null;
@@ -422,6 +467,7 @@ app.post('/api/admin/orders/:id/approve', requireAdmin, (req, res) => {
 app.post('/api/admin/orders/:id/decline', requireAdmin, (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status === 'paid' || order.razorpayOrderId) return res.status(400).json({ error: 'Cannot decline an order once payment has started.' });
   order.status = 'declined';
   saveDb();
   syncToGoogleSheet(order, 'ORDER_DECLINED');
@@ -453,10 +499,28 @@ app.get('/api/admin/catalog', requireAdmin, (req, res) => {
 
 app.post('/api/admin/catalog', requireAdmin, (req, res) => {
   const { accessories, materials, pins } = req.body || {};
-  if (materials) db.materials = materials;
-  if (Array.isArray(pins)) db.pins = pins.filter(p => /^\d{6}$/.test(p));
-  if (accessories) {
-    db.accessories = db.accessories.map(a => accessories[a.id] ? { ...a, ...accessories[a.id] } : a);
+  if (materials && typeof materials === 'object') {
+    Object.keys(db.materials).forEach(k => {
+      const v = Number(materials[k]);
+      if (Number.isFinite(v) && v >= 0) db.materials[k] = Math.floor(v);
+    });
+  }
+  if (Array.isArray(pins)) db.pins = [...new Set(pins.map(p => String(p).trim()).filter(p => /^\d{6}$/.test(p)))];
+  if (accessories && typeof accessories === 'object') {
+    db.accessories = db.accessories.map(a => {
+      const upd = accessories[a.id];
+      if (!upd) return a;
+      const price = Number(upd.price);
+      const cost = Number(upd.cost);
+      const max = Number(upd.max);
+      return {
+        ...a,
+        price: Number.isFinite(price) && price >= 0 ? Math.round(price) : a.price,
+        cost: Number.isFinite(cost) && cost >= 0 ? cost : a.cost,
+        max: Number.isFinite(max) && max >= 1 && max <= 20 ? Math.floor(max) : a.max,
+        enabled: Boolean(upd.enabled)
+      };
+    });
   }
   saveDb();
   res.json({ ok: true });
@@ -476,6 +540,14 @@ app.post('/api/admin/photo/:id', requireAdmin, (req, res) => {
 // --- SPA Routes ---
 app.get(['/', '/admin', '/order/:id'], (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// JSON error handler for malformed requests on /api/*
+app.use((err, req, res, next) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(err.status || 400).json({ error: err.message || 'Bad request.' });
+  }
+  next(err);
 });
 
 app.listen(PORT, () => {
