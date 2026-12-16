@@ -181,16 +181,19 @@ app.post('/api/orders', (req, res) => {
   const shipping = 79;
   const id = 'DP-' + crypto.randomBytes(3).toString('hex').toUpperCase();
   const token = accessToken || crypto.randomBytes(24).toString('hex');
+  const needsApproval = normalizedItems.some(item => item.product === 'custom');
+  const availableDates = getAvailableDates(normalizedItems);
+  const autoDate = delivery?.date && availableDates.includes(delivery.date) ? delivery.date : (availableDates[0] || delivery?.date || null);
 
   const order = {
     id,
     idempotency: idempotency || null,
     accessToken: token,
-    status: 'pending',
+    status: needsApproval ? 'pending' : 'approved',
     createdAt: new Date().toISOString(),
     customer,
     delivery: { ...delivery, source: 'razorpay' },
-    confirmedDate: null,
+    confirmedDate: needsApproval ? null : autoDate,
     items: normalizedItems,
     subtotal,
     shipping,
@@ -201,7 +204,7 @@ app.post('/api/orders', (req, res) => {
 
   db.orders.unshift(order);
   saveDb();
-  syncToGoogleSheet(order, 'ORDER_CREATED');
+  syncToGoogleSheet(order, needsApproval ? 'ORDER_CREATED' : 'ORDER_AUTO_APPROVED');
   res.json({ id: order.id, token });
 });
 
