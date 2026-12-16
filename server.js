@@ -182,6 +182,8 @@ function rzpAuthHeader() {
 }
 
 // --- Public API ---
+app.get('/health', (req, res) => res.json({ ok: true }));
+
 app.get('/api/config', (req, res) => {
   res.json({
     products: DEFAULT_PRODUCTS,
